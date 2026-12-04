@@ -1,0 +1,6 @@
+{
+  "name": "FairFlow: AI Financial Crime Triage Agent",
+  "description": "Multi-jurisdiction financial crime alert triage, network graph explainability, and multilingual victim intake assistant powered by Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

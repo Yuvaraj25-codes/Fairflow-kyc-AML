@@ -1,0 +1,91 @@
+name: FairFlow CI/CD (Free-Tier Cloud Run)
+
+on:
+  push:
+    branches: [main, staging]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  verify:
+    name: Typecheck, Build & Security Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Production Vite build
+        run: npm run build
+
+      - name: Check for hardcoded secrets
+        run: |
+          if grep -rnE "AIza[0-9A-Za-z_-]{30,}|sk_live_[0-9A-Za-z]{20,}|ghp_[0-9A-Za-z]{30,}|PRIVATE KEY" src server.ts index.html; then
+            echo "Potential hardcoded secret detected!"
+            exit 1
+          fi
+          echo "No hardcoded secrets found."
+
+  deploy-staging:
+    name: Deploy to Cloud Run (Staging)
+    needs: verify
+    if: github.ref == 'refs/heads/staging'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Deploy Staging Service
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: fairflow-staging
+          region: ${{ vars.GCP_REGION || 'us-central1' }}
+          source: .
+          env_vars: NODE_ENV=production,APP_URL=${{ vars.STAGING_APP_URL }}
+          secrets: GEMINI_API_KEY=GEMINI_API_KEY:latest
+          flags: --allow-unauthenticated --min-instances=0 --max-instances=2 --memory=512Mi
+
+  deploy-production:
+    name: Deploy to Cloud Run (Production)
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Deploy Production Service
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: fairflow-prod
+          region: ${{ vars.GCP_REGION || 'us-central1' }}
+          source: .
+          env_vars: NODE_ENV=production,APP_URL=${{ vars.PROD_APP_URL }}
+          secrets: GEMINI_API_KEY=GEMINI_API_KEY:latest
+          flags: --allow-unauthenticated --min-instances=0 --max-instances=3 --memory=512Mi
