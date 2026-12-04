@@ -1,0 +1,204 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny all paths unless explicitly matched below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened reusable primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidJurisdiction(code) {
+      return code is string && code in ['US', 'UK', 'EU', 'SG', 'IN'];
+    }
+
+    function isValidRiskTier(tier) {
+      return tier is string && tier in ['High', 'Medium', 'Low'];
+    }
+
+    function isValidCaseStatus(status) {
+      return status is string && status in ['Escalated', 'KYC Requested', 'Closed'];
+    }
+
+    // Entity validation blueprint: UserProfile
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Entity validation blueprint: SavedCase
+    function isValidSavedCase(data) {
+      return data.keys().hasAll([
+          'ownerId', 'alertId', 'customerName', 'jurisdictionCode',
+          'riskScore', 'riskTier', 'status', 'summary',
+          'firedRuleChips', 'analystNote', 'savedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'alertId', 'customerName', 'jurisdictionCode',
+          'riskScore', 'riskTier', 'status', 'summary',
+          'firedRuleChips', 'analystNote', 'savedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.alertId is string && data.alertId.size() >= 1 && data.alertId.size() <= 64 && data.alertId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 140
+        && isValidJurisdiction(data.jurisdictionCode)
+        && data.riskScore is number && data.riskScore >= 0 && data.riskScore <= 100
+        && isValidRiskTier(data.riskTier)
+        && isValidCaseStatus(data.status)
+        && data.summary is string && data.summary.size() <= 1200
+        && data.firedRuleChips is list && data.firedRuleChips.size() <= 10
+        && (data.firedRuleChips.size() == 0 || (data.firedRuleChips[0] is string && data.firedRuleChips[0].size() <= 80))
+        && data.analystNote is string && data.analystNote.size() <= 1000
+        && data.savedAt is string && data.savedAt.size() >= 1 && data.savedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Entity validation blueprint: AuditLog
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'ownerId', 'alertId', 'jurisdictionCode', 'decision', 'note', 'timestamp', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'alertId', 'jurisdictionCode', 'decision', 'note', 'timestamp', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.alertId is string && data.alertId.size() >= 1 && data.alertId.size() <= 64 && data.alertId.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidJurisdiction(data.jurisdictionCode)
+        && data.decision is string && data.decision.size() >= 1 && data.decision.size() <= 120
+        && data.note is string && data.note.size() <= 1000
+        && data.timestamp is string && data.timestamp.size() >= 1 && data.timestamp.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    // Private analyst profile (strict PII isolation: owner get only, no collection list)
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']);
+
+      allow delete: if isVerifiedUser() && isOwner(userId) && isValidId(userId);
+
+      // Per-user saved triage cases (Master Gate verifies parent user doc exists on writes)
+      match /savedCases/{caseId} {
+        allow get: if isVerifiedUser()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(caseId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isVerifiedUser()
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(caseId)
+          && isValidSavedCase(incoming())
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedUser()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(caseId)
+          && isValidSavedCase(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().alertId == existing().alertId
+          && incoming().customerName == existing().customerName
+          && incoming().jurisdictionCode == existing().jurisdictionCode
+          && incoming().riskScore == existing().riskScore
+          && incoming().riskTier == existing().riskTier
+          && incoming().summary == existing().summary
+          && incoming().firedRuleChips == existing().firedRuleChips
+          && incoming().savedAt == existing().savedAt
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existing().status != 'Closed'
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'analystNote', 'updatedAt']);
+
+        allow delete: if isVerifiedUser()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(caseId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // Per-user append-only immutable analyst decision audit log
+      match /auditLogs/{logId} {
+        allow get: if isVerifiedUser()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(logId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isVerifiedUser()
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(logId)
+          && isValidAuditLog(incoming())
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

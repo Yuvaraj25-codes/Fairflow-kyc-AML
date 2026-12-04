@@ -91,7 +91,7 @@ export const SavedLibraryView: React.FC<SavedLibraryViewProps> = ({
           <span className="font-semibold text-slate-900">Saved Case Library: </span>
           Preloaded with 3 realistic synthetic case dossiers so you can immediately organize
           dispositions, edit analyst notes, jump back into full alert triage, or export case
-          summaries (.txt). Bookmark any alert from Analyst Triage to add it here in session memory.
+          summaries (.txt). Sign in with Google to save your cases and audit trail across sessions.
         </div>
       </section>
 
@@ -190,14 +190,20 @@ export const SavedLibraryView: React.FC<SavedLibraryViewProps> = ({
                         <Download className="w-3.5 h-3.5" aria-hidden="true" />
                         Export (.txt)
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => startEdit(item)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
-                        Edit
-                      </button>
+                      {item.status !== "Closed" ? (
+                        <button
+                          type="button"
+                          onClick={() => startEdit(item)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
+                          Edit
+                        </button>
+                      ) : (
+                        <span className="px-2.5 py-1.5 text-xs font-medium text-slate-500 bg-slate-100 border border-slate-200 rounded-md">
+                          Locked
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => onDeleteCase(item.id)}

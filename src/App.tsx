@@ -1,5 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Globe, Shield } from "lucide-react";
+import { Globe, LogIn, LogOut, Shield } from "lucide-react";
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from "firebase/auth";
+import { auth, googleProvider } from "./lib/firebase";
+import {
+  createAuditLogInFirestore,
+  deleteSavedCaseInFirestore,
+  ensureUserProfile,
+  saveCaseToFirestore,
+  seedInitialCasesIfEmpty,
+  subscribeAuditLogs,
+  subscribeSavedCases,
+  updateSavedCaseInFirestore,
+} from "./lib/firestoreStore";
 import { JURISDICTIONS, formatCurrency } from "./config/jurisdictions";
 import {
   buildNetworkGraph,
@@ -75,8 +92,86 @@ export default function App() {
   const [triageBillingUrl, setTriageBillingUrl] = useState<string | null>(null);
   const [triageBillingPaused, setTriageBillingPaused] = useState<boolean>(false);
 
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [authBusy, setAuthBusy] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
   const [savedCases, setSavedCases] = useState<SavedCaseItem[]>(() => createPreloadedSavedCases());
+
+  // Subscribe to Firebase Authentication state
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Sync saved cases and immutable audit trail with Firestore when signed in
+  useEffect(() => {
+    if (!authReady) return;
+    if (!user || !user.emailVerified) {
+      setSavedCases(createPreloadedSavedCases());
+      setAuditLog([]);
+      return;
+    }
+
+    let active = true;
+    let unsubCases: (() => void) | undefined;
+    let unsubLogs: (() => void) | undefined;
+
+    (async () => {
+      try {
+        await ensureUserProfile(user);
+        if (!active) return;
+        await seedInitialCasesIfEmpty(user.uid, createPreloadedSavedCases());
+        if (!active) return;
+        unsubCases = subscribeSavedCases(user.uid, (items) => {
+          if (active) setSavedCases(items);
+        });
+        unsubLogs = subscribeAuditLogs(user.uid, (entries) => {
+          if (active) setAuditLog(entries);
+        });
+      } catch (err) {
+        console.error("Failed to initialize user workspace sync:", err);
+      }
+    })();
+
+    return () => {
+      active = false;
+      unsubCases?.();
+      unsubLogs?.();
+    };
+  }, [authReady, user]);
+
+  const handleGoogleSignIn = async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code !== "auth/popup-closed-by-user" && code !== "auth/cancelled-popup-request") {
+        setAuthError("Unable to complete Google sign-in. Please allow popups and try again.");
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signOut(auth);
+    } catch (err) {
+      console.error("Sign out error:", err);
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
   // Victim Assistant state
   const [victimMessages, setVictimMessages] = useState<VictimChatMessage[]>(() =>
@@ -203,44 +298,66 @@ export default function App() {
       decision,
       note: note.trim() || "—",
     };
-    setAuditLog((prev) => [entry, ...prev]);
+    if (user && user.emailVerified) {
+      void createAuditLogInFirestore(user.uid, entry).catch((err) => {
+        console.error("Failed to save audit log:", err);
+      });
+    } else {
+      setAuditLog((prev) => [entry, ...prev]);
+    }
   };
 
   const handleSaveCase = (alert: ScoredAlert, summary: string, note: string) => {
-    setSavedCases((prev) => {
-      if (prev.some((c) => c.alertId === alert.alertId)) return prev;
-      const status: SavedCaseItem["status"] =
-        alert.riskTier === "High"
-          ? "Escalated"
-          : alert.riskTier === "Medium"
-            ? "KYC Requested"
-            : "Closed";
-      const next: SavedCaseItem = {
-        id: `CASE-${Date.now()}`,
-        alertId: alert.alertId,
-        customerName: alert.customerName,
-        jurisdictionCode,
-        riskScore: alert.riskScore,
-        riskTier: alert.riskTier,
-        status,
-        savedAt: new Date().toISOString(),
-        summary,
-        firedRuleChips: alert.firedRules.map((r) => r.shortChip),
-        analystNote: note || "Saved from Analyst Triage for follow-up review.",
-      };
-      return [next, ...prev];
-    });
+    if (savedCases.some((c) => c.alertId === alert.alertId)) return;
+    const status: SavedCaseItem["status"] =
+      alert.riskTier === "High"
+        ? "Escalated"
+        : alert.riskTier === "Medium"
+          ? "KYC Requested"
+          : "Closed";
+    const next: SavedCaseItem = {
+      id: `CASE-${Date.now()}`,
+      alertId: alert.alertId,
+      customerName: alert.customerName,
+      jurisdictionCode,
+      riskScore: alert.riskScore,
+      riskTier: alert.riskTier,
+      status,
+      savedAt: new Date().toISOString(),
+      summary,
+      firedRuleChips: alert.firedRules.map((r) => r.shortChip),
+      analystNote: note || "Saved from Analyst Triage for follow-up review.",
+    };
+    if (user && user.emailVerified) {
+      void saveCaseToFirestore(user.uid, next).catch((err) => {
+        console.error("Failed to save case:", err);
+      });
+    } else {
+      setSavedCases((prev) => [next, ...prev]);
+    }
   };
 
   const handleUpdateSavedCase = (
     id: string,
     updates: { status?: SavedCaseItem["status"]; analystNote?: string }
   ) => {
-    setSavedCases((prev) => prev.map((c) => (c.id === id ? { ...c, ...updates } : c)));
+    if (user && user.emailVerified) {
+      void updateSavedCaseInFirestore(user.uid, id, updates).catch((err) => {
+        console.error("Failed to update case:", err);
+      });
+    } else {
+      setSavedCases((prev) => prev.map((c) => (c.id === id ? { ...c, ...updates } : c)));
+    }
   };
 
   const handleDeleteSavedCase = (id: string) => {
-    setSavedCases((prev) => prev.filter((c) => c.id !== id));
+    if (user && user.emailVerified) {
+      void deleteSavedCaseInFirestore(user.uid, id).catch((err) => {
+        console.error("Failed to delete case:", err);
+      });
+    } else {
+      setSavedCases((prev) => prev.filter((c) => c.id !== id));
+    }
   };
 
   const handleInspectSavedCase = (item: SavedCaseItem) => {
@@ -419,7 +536,7 @@ export default function App() {
               id="jurisdiction-select"
               value={jurisdictionCode}
               onChange={(e) => setJurisdictionCode(e.target.value as JurisdictionCode)}
-              className="h-9 px-2.5 sm:px-3 pr-7 text-xs sm:text-sm font-medium text-slate-900 bg-white border border-slate-300 rounded-lg hover:border-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 cursor-pointer max-w-[160px] sm:max-w-none"
+              className="h-9 px-2.5 sm:px-3 pr-7 text-xs sm:text-sm font-medium text-slate-900 bg-white border border-slate-300 rounded-lg hover:border-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 cursor-pointer max-w-[140px] sm:max-w-[240px]"
             >
               {(Object.keys(JURISDICTIONS) as JurisdictionCode[]).map((code) => (
                 <option key={code} value={code}>
@@ -428,8 +545,43 @@ export default function App() {
                 </option>
               ))}
             </select>
+
+            {user ? (
+              <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
+                <span className="hidden lg:inline text-xs font-medium text-slate-700 max-w-[120px] truncate">
+                  {user.displayName || user.email}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  disabled={authBusy}
+                  className="h-9 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Sign out</span>
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleGoogleSignIn()}
+                disabled={authBusy || !authReady}
+                className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Sign in</span>
+              </button>
+            )}
           </div>
         </div>
+        {authError && (
+          <div
+            role="alert"
+            className="bg-amber-50 border-t border-amber-200 px-4 py-1.5 text-center text-xs text-amber-900"
+          >
+            {authError}
+          </div>
+        )}
       </header>
 
       {/* Main Content Container */}
